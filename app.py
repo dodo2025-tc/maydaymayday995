@@ -1,5 +1,6 @@
 from datetime import datetime
 from io import BytesIO
+import re
 import pandas as pd
 import streamlit as st
 
@@ -39,6 +40,7 @@ st.markdown(
 
 import html as _html
 import streamlit.components.v1 as _components
+
 
 def render_left_copy_box(text: str, key_prefix: str = "copy"):
   escaped_js = (
@@ -94,6 +96,41 @@ def render_left_copy_box(text: str, key_prefix: str = "copy"):
   </script>
   """
   _components.html(html_code, height=95)
+
+
+def extract_brand_name(en_name: str) -> str:
+  """移除英文名稱中的注射劑型字眼（for injection / injection / inj. 等），保留商品名"""
+  cleaned = en_name
+  cleaned = re.sub(r"\([^)]*injection[^)]*\)", "", cleaned, flags=re.IGNORECASE)
+  patterns = [
+      r"\bpowder\s+for\s+concentrate\s+for\s+solution\s+for\s+infusion\b",
+      r"\bconcentrate\s+for\s+solution\s+for\s+infusion\b",
+      r"\bconcentrated\s+solution\s+for\s+infusion\b",
+      r"\bsolution\s+for\s+subcutaneous\s+injection\b",
+      r"\bsolution\s+for\s+injection\b",
+      r"\bsolution\s+for\s+infusion\b",
+      r"\binjection\s+solution\b",
+      r"\binjection\s+usp\b",
+      r"\bfor\s+injectable\s+suspension\b",
+      r"\bfor\s+injection\b",
+      r"\binjection\b",
+      r"\binj\.?\b",
+      r"\bfreeze-dried\s+powder\s+for\s+injection(?:\s+\d+\s*mg)?\b",
+  ]
+  for pat in patterns:
+    cleaned = re.sub(pat, "", cleaned, flags=re.IGNORECASE)
+  cleaned = re.sub(r"\(\s*\)", "", cleaned)
+  cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—/")
+  return cleaned
+
+
+def format_donation_drug_name(generic_name: str, en_name: str) -> str:
+  """組合大德捐品名格式：學名 (商品名)，例如 Cisplatin (Kemoplat)"""
+  brand = extract_brand_name(en_name)
+  generic_clean = generic_name.strip()
+  if not brand or generic_clean.lower() == brand.lower():
+    return generic_clean
+  return f"{generic_clean} ({brand})"
 
 
 # ==========================================
@@ -1623,7 +1660,7 @@ elif page == "📦 醫療物資請領清單":
 # ==========================================
 elif page == "💊 化療藥緊急請領":
   st.title("💊 緊急請領當日上單")
-  st.markdown("請勾選需要申請調撥的藥品（選項顯示格式為：**儲位 + 英文名稱**）：")
+  st.markdown("請勾選需要申請調撥的藥品（選項顯示格式為：**儲位 + 商品名**）：")
   st.divider()
 
   selected_chemo_items = []
@@ -1633,12 +1670,16 @@ elif page == "💊 化療藥緊急請領":
       chemo_transfer_items
   ):
     loc_str = loc.strip() if loc.strip() else "無儲位"
-    checkbox_label = f"{loc_str} {en_name}"
+    brand_name = extract_brand_name(en_name)
+    checkbox_label = f"{loc_str} {brand_name}"
 
     with cols[i % 2]:
       if st.checkbox(checkbox_label, key=f"chemo_trans_chk_{i}"):
         selected_chemo_items.append({
+            "idx": i,
+            "儲位": loc_str,
             "料號": code,
+            "學名": generic_name,
             "英文名稱": en_name,
             "規格": spec,
             "中文名稱": cn_name,
@@ -1653,6 +1694,8 @@ elif page == "💊 化療藥緊急請領":
   def reset_chemo_selection():
     for idx in range(len(chemo_transfer_items)):
       st.session_state[f"chemo_trans_chk_{idx}"] = False
+      if f"chemo_donation_qty_{idx}" in st.session_state:
+        del st.session_state[f"chemo_donation_qty_{idx}"]
 
   col_title, col_reset = st.columns([3, 1])
   with col_title:
@@ -1661,14 +1704,13 @@ elif page == "💊 化療藥緊急請領":
     st.button("🔄 一鍵重製", on_click=reset_chemo_selection, use_container_width=True)
 
   if selected_chemo_items:
-    # 1. 顯示勾選完的清單：僅顯示 [料號, 英文名稱, 規格]，不含儲位
+    # 1. 顯示勾選完的清單：僅顯示 [料號, 英文名稱, 規格]，不含儲位（完全保留原樣）
     df_chemo_selected = pd.DataFrame(selected_chemo_items)[
         ["料號", "英文名稱", "規格"]
     ]
     st.dataframe(df_chemo_selected, use_container_width=True, hide_index=True)
 
-    # 2. 產生申請文字
-    # 格式：因化療作業原因所需 ，申請調撥領用 + 第一中文名稱 + 第二英文名稱 + 第三規格 + 四個空白鍵 + vial
+    # 2. 產生申請文字（完全保留原樣）
     item_strings = [
         f"{item['中文名稱']} {item['英文名稱']} {item['規格']}    vial"
         for item in selected_chemo_items
@@ -1679,6 +1721,50 @@ elif page == "💊 化療藥緊急請領":
 
     st.subheader("📝 自動產生申請原因文字")
     render_left_copy_box(generated_reason_text, key_prefix="chemo_reason")
+
+    # 3. 新增：已勾選清單2 (for 大德捐)
+    st.markdown("---")
+    st.subheader("📋 已勾選清單2 (for 大德捐)")
+    st.caption("請在下方輸入各品項數量（單位固定為 Vial，填寫人固定為 楊家榮）：")
+
+    donation_rows = []
+    qty_cols = st.columns(2)
+    for k, item in enumerate(selected_chemo_items):
+      formatted_drug_name = format_donation_drug_name(
+          item["學名"], item["英文名稱"]
+      )
+      with qty_cols[k % 2]:
+        qty = st.number_input(
+            f"{item['儲位']} | {formatted_drug_name}",
+            min_value=1,
+            value=1,
+            step=1,
+            key=f"chemo_donation_qty_{item['idx']}",
+        )
+      donation_rows.append({
+          "儲位": item["儲位"],
+          "品名": formatted_drug_name,
+          "規格": item["規格"],
+          "單位": "Vial",
+          "數量": qty,
+          "料號": item["料號"],
+          "填寫人": "楊家榮",
+      })
+
+    df_donation = pd.DataFrame(donation_rows)
+    st.dataframe(df_donation, use_container_width=True, hide_index=True)
+
+    donation_output = BytesIO()
+    with pd.ExcelWriter(donation_output, engine="openpyxl") as writer:
+      df_donation.to_excel(writer, index=False, sheet_name="大德捐清單")
+    st.download_button(
+        label="📥 下載大德捐清單 Excel 檔",
+        data=donation_output.getvalue(),
+        file_name=f"大德捐清單_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+        mime=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+    )
   else:
     st.info("👆 請在上方勾選需要調撥領用的藥品項目。")
 
